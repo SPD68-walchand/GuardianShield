@@ -13,45 +13,16 @@
 // For multi-instance safety, ensure only one worker instance per user partition.
 
 const { Worker } = require("bullmq");
-const crypto = require("crypto");
 
 const prisma = require("../config/prisma");
 const connection = require("../config/redis");
 
 const { generateHash } = require("../algorithams/generateHash");
+const { buildAuditSnapshot, signAuditLog } = require("../algorithams/auditSignature");
 const { writeTransactionBackup } = require("../services/s3BackupService");
 
 const ledgerEventBus = require("../events/ledgerEventBus");
 const { EVENTS } = require("../events/eventTypes");
-
-// -----------------------------------------------------------------------------
-// BUILD AUDIT SNAPSHOT (must match verification logic exactly)
-// -----------------------------------------------------------------------------
-
-function buildAuditSnapshot(payload) {
-  return {
-    id: payload.id,
-    userId: payload.userId,
-    amount:
-      typeof payload.amount === "object"
-        ? payload.amount.toString()
-        : String(payload.amount),
-
-    description: payload.description,
-    createdAt: payload.createdAt,
-  };
-}
-
-// -----------------------------------------------------------------------------
-// HMAC SIGNATURE (extra integrity layer)
-// -----------------------------------------------------------------------------
-
-function generateHmac(data, secret) {
-  return crypto
-    .createHmac("sha256", secret)
-    .update(JSON.stringify(data))
-    .digest("hex");
-}
 
 // -----------------------------------------------------------------------------
 // CORE PROCESSING (Idempotent + Chain Builder)
@@ -128,17 +99,12 @@ async function processEvent(data) {
     const currentHash = generateHash(auditData, previousHash, now);
 
     // Generate HMAC signature (tamper detection layer)
-    const secret = process.env.JWT_SECRET || "guardian-shield-secret";
-
-    const hmacSignature = generateHmac(
-      {
-        auditData,
-        previousHash,
-        currentHash,
-        sequenceNumber: nextSequence,
-      },
-      secret
-    );
+    const hmacSignature = signAuditLog({
+      auditData,
+      previousHash,
+      currentHash,
+      sequenceNumber: nextSequence,
+    });
 
     // Create immutable audit log
     const securityLog = await tx.securityLog.create({
@@ -260,16 +226,15 @@ auditWorker.on("failed", async (job, err) => {
   console.error(`[Worker] Failed: ${job.id} → ${err.message}`);
 
   const { outboxEventId } = job.data;
-  const attemptsLeft =
-    (job.opts.attempts || 3) - (job.attemptsMade + 1);
 
-  if (attemptsLeft <= 0) {
+  // BullMQ has already counted this attempt in attemptsMade.
+  if (job.attemptsMade >= (job.opts.attempts || 1)) {
     await prisma.auditOutbox.update({
       where: { id: outboxEventId },
       data: { status: "FAILED" },
     });
 
-    console.log(`[Worker] Permanently failed: ${outboxEventId}`);
+    console.log(`[Worker] Out of attempts: ${outboxEventId}. The outbox scheduler will retry it later.`);
   }
 });
 

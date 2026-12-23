@@ -60,49 +60,37 @@ function parseSequenceFromKey(key) {
 }
 
 // ----------------------------
-// LIST USER BACKUPS
-// Fully paginates through S3 (ListObjectsV2 caps at 1000 keys per page,
-// so a user with more backups than that would otherwise be silently
-// truncated). Keeps requesting continuation pages until IsTruncated is
-// false or the maxKeys budget is reached.
+// LIST ALL BACKUPS OF ONE USER
+// S3 returns at most 1000 keys per request, so keep asking for the next page
+// until there are none left. There is no upper limit: stopping early would
+// make the "latest" backup wrong and leave a repair incomplete.
 // ----------------------------
-async function listUserBackups(userId, maxKeys = 1000) {
+async function listUserBackups(userId) {
     const prefix = `${S3_PREFIX}/${userId}/transactions/`;
-
-    let files = [];
-    let continuationToken = undefined;
+    const files = [];
+    let continuationToken;
 
     do {
-        const command = new ListObjectsV2Command({
-            Bucket: S3_BUCKET,
-            Prefix: prefix,
-            MaxKeys: 1000,
-            ContinuationToken: continuationToken,
-        });
+        const result = await s3Client.send(
+            new ListObjectsV2Command({
+                Bucket: S3_BUCKET,
+                Prefix: prefix,
+                ContinuationToken: continuationToken,
+            })
+        );
 
-        const result = await s3Client.send(command);
-
-        const page = (result.Contents || [])
-            .filter((obj) => obj.Key)
-            .map((obj) => ({
-                Key: obj.Key,
-                LastModified: obj.LastModified,
-            }));
-
-        files = files.concat(page);
+        for (const obj of result.Contents || []) {
+            files.push({ Key: obj.Key, LastModified: obj.LastModified });
+        }
 
         continuationToken = result.IsTruncated
             ? result.NextContinuationToken
             : undefined;
-    } while (continuationToken && files.length < maxKeys);
+    } while (continuationToken);
 
-    if (maxKeys && files.length > maxKeys) {
-        files = files.slice(0, maxKeys);
-    }
-
-    files.sort((a, b) => parseSequenceFromKey(a.Key) - parseSequenceFromKey(b.Key));
-
-    return files;
+    return files.sort(
+        (a, b) => parseSequenceFromKey(a.Key) - parseSequenceFromKey(b.Key)
+    );
 }
 
 // ----------------------------
@@ -126,31 +114,16 @@ async function getObjectBody(key) {
 }
 
 // ----------------------------
-// GET LATEST BACKUP
+// DOWNLOAD + PARSE ONE BACKUP
+// Returns null when the file is empty or is not valid JSON.
 // ----------------------------
-async function getLatestUserBackup(userId) {
-    const backups = await listUserBackups(userId);
-    if (!backups.length) {
+async function readBackup(key) {
+    const body = await getObjectBody(key);
+    try {
+        return body ? JSON.parse(body) : null;
+    } catch {
         return null;
     }
-
-    const latest = backups[backups.length - 1];
-    const body = await getObjectBody(latest.Key);
-
-    let parsed = null;
-    try {
-        parsed = body ? JSON.parse(body) : null;
-    } catch (err) {
-        parsed = {
-            error: "Invalid JSON in S3 object",
-            raw: body,
-        };
-    }
-
-    return {
-        key: latest.Key,
-        body: parsed,
-    };
 }
 
 // ----------------------------
@@ -159,7 +132,8 @@ async function getLatestUserBackup(userId) {
 module.exports = {
     buildTransactionBackupKey,
     uploadTransactionBackup,
+    parseSequenceFromKey,
     listUserBackups,
     getObjectBody,
-    getLatestUserBackup,
+    readBackup,
 };

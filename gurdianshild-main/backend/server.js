@@ -2,6 +2,7 @@ require("dotenv").config();
 const app = require("./app");
 const prisma = require("./config/prisma"); 
 const publisherJob = require("./crone-jobs/outboxSchedule");
+const { registerNightlyVerification } = require("./crone-jobs/scheduleVerification");
 
 const { initSocketServer } = require("./realtime/socketServer");
 
@@ -31,6 +32,7 @@ async function startServer() {
       try {
         await publisherJob.start();
         console.log("📦 Outbox publisher started");
+        await registerNightlyVerification();
       } catch (err) {
         console.error("[StartupJob] Failed to start:", err.message);
         process.exit(1);

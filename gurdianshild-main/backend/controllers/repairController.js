@@ -84,7 +84,9 @@ async function triggerRepair(req, res) {
                 userId: Number(userId),
                 incidentId: Number(incident.id),
             },
-            { jobId }
+            // Finished jobs are removed, otherwise the old jobId would silently
+            // block every later repair for this user.
+            { jobId, removeOnComplete: true, removeOnFail: true }
         );
 
         emit(EVENTS.REPAIR_STARTED, {

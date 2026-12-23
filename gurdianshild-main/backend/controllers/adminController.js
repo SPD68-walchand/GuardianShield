@@ -166,23 +166,28 @@ async function repairUserChain(req, res) {
             });
         }
 
-        // Find the latest active incident
+        // Only an APPROVED incident can be repaired (repairService enforces this)
         const incident = await prisma.incident.findFirst({
-            where: { userId: Number(userId), status: { in: ["OPEN", "UNDER_REVIEW", "APPROVED"] } },
+            where: { userId: Number(userId), status: "APPROVED" },
             orderBy: { createdAt: "desc" },
         });
 
         if (!incident) {
             return res.status(400).json({
                 success: false,
-                message: `No active incident found for user ${userId}.`,
+                message: `No approved incident found for user ${userId}. Approve the incident first.`,
             });
         }
 
-        await repairQueue.add("repair-user", {
-            userId: Number(userId),
-            incidentId: Number(incident.id),
-        });
+        await repairQueue.add(
+            "repair-user",
+            {
+                userId: Number(userId),
+                incidentId: Number(incident.id),
+            },
+            // Same jobId as repairController, so double clicks queue one repair.
+            { jobId: `repair-user-${userId}`, removeOnComplete: true, removeOnFail: true }
+        );
 
         emit(EVENTS.REPAIR_STARTED, {
             userId: Number(userId),

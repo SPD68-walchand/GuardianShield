@@ -1,18 +1,12 @@
-const crypto = require("crypto");
 const prisma = require("../config/prisma");
 const { emit, EVENTS } = require("./socketEventService");
 const incidentRepository = require("../repositories/incidentRepository");
 const { listUserBackups, getObjectBody } = require("../repositories/s3BackupRepository");
+const { generateHash } = require("../algorithams/generateHash");
+const { buildAuditSnapshot, signAuditLog } = require("../algorithams/auditSignature");
 
-// ---------------------------------------------------------------------------
-// CRYPTO HELPERS
-// ---------------------------------------------------------------------------
-function generateHmac(data, secret) {
-    return crypto
-        .createHmac("sha256", secret)
-        .update(JSON.stringify(data))
-        .digest("hex");
-}
+// A long history needs more than Prisma's default 5 seconds.
+const REPAIR_TX_OPTIONS = { maxWait: 10_000, timeout: 5 * 60 * 1000 };
 
 // ---------------------------------------------------------------------------
 // S3 RESTORE — fetch full sorted history for a user
@@ -20,7 +14,7 @@ function generateHmac(data, secret) {
 // dropped record — a repair must never proceed on a gappy/partial history.
 // ---------------------------------------------------------------------------
 async function fetchTransactionHistoryFromS3(userId) {
-    const backups = await listUserBackups(userId, 1000);
+    const backups = await listUserBackups(userId);
     const history = [];
 
     for (const backup of backups) {
@@ -97,74 +91,75 @@ async function assertBoundaryLinksToTrustedChain(userId, history, startIndex) {
 }
 
 // ---------------------------------------------------------------------------
-// LOCK — atomically mark one user's ledger as UNDER_REPAIR.
+// VALIDATE + PREPARE — prove every backup is genuine before touching the DB.
 //
-// This is the authoritative concurrency guard for the whole repair flow.
-// The controller's pre-check (findUnique before enqueueing) is only a fast,
-// non-atomic UX shortcut — two requests can both pass it. This function is
-// what actually prevents two repairs from running for the same user:
+// 1. Each record's prevHash must equal the hash of the record before it.
+// 2. Recalculating the hash from the backup's own data must give the hash
+//    saved in that backup. A damaged or edited file fails here.
 //
-//   - If a ledgerState row already exists, we try to flip it to
-//     UNDER_REPAIR only where status != UNDER_REPAIR. Postgres/MySQL row
-//     locking on the UPDATE means, if two transactions race, exactly one
-//     of them will see rowCount === 1 and the other will see 0.
-//   - If no row exists yet, we attempt a create guarded by the unique
-//     constraint on userId. If two transactions race to create it, one
-//     succeeds and the other hits a unique-constraint violation, which we
-//     translate into the same "already in progress" error.
-//
-// Either way, whichever caller loses the race throws before touching any
-// transaction/securityLog rows, so at most one repair can proceed per user
-// regardless of how many jobs got enqueued or how many workers are running.
+// Older backups were saved with the wrong createdAt, so if S3's timestamp does
+// not reproduce the hash we also try the one in PostgreSQL. This is safe: a
+// wrong timestamp cannot produce the right hash.
 // ---------------------------------------------------------------------------
-async function lockLedgerForRepair(userId, incidentId) {
-    const numericUserId = Number(userId);
-
-    await prisma.$transaction(async (tx) => {
-        const updateResult = await tx.ledgerState.updateMany({
-            where: {
-                userId: numericUserId,
-                status: { not: "UNDER_REPAIR" },
-            },
-            data: {
-                status: "UNDER_REPAIR",
-                lockedAt: new Date(),
-                lockedReason: "Chain repair in progress",
-                incidentId: Number(incidentId),
-            },
-        });
-
-        if (updateResult.count === 1) {
-            return; // won the race, lock acquired
+function prepareRecords(history, startIndex, dbTimestampsBySeq = new Map()) {
+    return history.slice(startIndex).map((record, i, records) => {
+        if (i > 0 && record.prevHash !== records[i - 1].hash) {
+            throw new Error(
+                `[RepairService] S3 backup ${record.seq} does not link to backup ${record.seq - 1}`
+            );
         }
 
-        // Either the row doesn't exist yet, or it's already UNDER_REPAIR.
-        const existing = await tx.ledgerState.findUnique({
-            where: { userId: numericUserId },
-        });
+        const auditData = buildAuditSnapshot(record.transactionData);
+        const hashTimestamp = [record.createdAt, dbTimestampsBySeq.get(record.seq)]
+            .filter(Boolean)
+            .find((time) => generateHash(auditData, record.prevHash, time) === record.hash);
 
-        if (existing) {
-            // It exists and updateMany matched 0 rows => it must already be UNDER_REPAIR.
-            throw new Error(`Repair already in progress for user ${userId}`);
+        if (!hashTimestamp) {
+            throw new Error(
+                `[RepairService] S3 backup ${record.seq} is damaged: its data does not match its hash`
+            );
         }
 
-        try {
-            await tx.ledgerState.create({
-                data: {
-                    userId: numericUserId,
-                    status: "UNDER_REPAIR",
-                    lockedAt: new Date(),
-                    lockedReason: "Chain repair in progress",
-                    incidentId: Number(incidentId),
-                },
-            });
-        } catch (err) {
-            // Unique constraint violation => another transaction created it first.
-            throw new Error(`Repair already in progress for user ${userId}`);
-        }
+        return { ...record, auditData, hashTimestamp: new Date(hashTimestamp) };
+    });
+}
+
+// ---------------------------------------------------------------------------
+// LOCK — must run inside the same DB transaction as the restore.
+//
+// updateMany with a status condition is atomic: if two repairs race, the
+// second waits for the first and then matches 0 rows, so it stops.
+//
+// Because the lock and the restore share one transaction, any failure or crash
+// rolls back BOTH. The incident is APPROVED again and the job can be retried.
+// ---------------------------------------------------------------------------
+async function lockLedgerForRepair(tx, userId, incidentId) {
+    const claimed = await tx.incident.updateMany({
+        where: { id: incidentId, status: "APPROVED" },
+        data: { status: "REPAIRING", resolvedBy: null, resolvedAt: null },
+    });
+    if (claimed.count !== 1) {
+        throw new Error(`Incident ${incidentId} is no longer APPROVED`);
+    }
+
+    const lock = {
+        status: "UNDER_REPAIR",
+        lockedAt: new Date(),
+        lockedReason: "Chain repair in progress",
+        incidentId,
+    };
+    const locked = await tx.ledgerState.updateMany({
+        where: { userId, status: { not: "UNDER_REPAIR" } },
+        data: lock,
     });
 
-    return incidentRepository.updateIncidentStatus(incidentId, "REPAIRING");
+    if (locked.count === 0) {
+        const existing = await tx.ledgerState.findUnique({ where: { userId } });
+        if (existing) {
+            throw new Error(`Repair already in progress for user ${userId}`);
+        }
+        await tx.ledgerState.create({ data: { userId, ...lock } });
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -216,15 +211,18 @@ async function unlockRepairedLedger(userId) {
 }
 
 // ---------------------------------------------------------------------------
-// REPAIR — restore from S3 + rebuild hash chain in DB for a specific user
+// REPAIR — restore from S3, from the first corrupted record to the end
 // ---------------------------------------------------------------------------
-async function repairUserLedgerFromS3(userId, incidentId) {
-    // Validate incident belongs to this user and is APPROVED
+async function repairUserLedgerFromS3(rawUserId, rawIncidentId) {
+    const userId = Number(rawUserId);
+    const incidentId = Number(rawIncidentId);
+
+    // STEP 1: the incident must exist, belong to this user and be APPROVED
     const incident = await incidentRepository.findIncidentById(incidentId);
     if (!incident) {
         throw new Error(`Incident ${incidentId} not found`);
     }
-    if (Number(incident.userId) !== Number(userId)) {
+    if (incident.userId !== userId) {
         throw new Error(`Incident ${incidentId} does not belong to user ${userId}`);
     }
     if (incident.status !== "APPROVED") {
@@ -233,196 +231,105 @@ async function repairUserLedgerFromS3(userId, incidentId) {
         );
     }
 
-    // Fetch full S3 history for this user (throws on any unparsable/missing record)
+    // STEP 2: download the user's full history from S3
     const history = await fetchTransactionHistoryFromS3(userId);
-
     if (!history.length) {
         throw new Error(`No S3 backup history found for user ${userId}`);
     }
 
-    const corruptionStartSeq = incident.corruptionStartSeq;
-    const startIndex = history.findIndex((record) => record.seq >= corruptionStartSeq);
-
+    // STEP 3: find the first corrupted record
+    const { corruptionStartSeq } = incident;
+    const startIndex = history.findIndex((record) => record.seq === corruptionStartSeq);
     if (startIndex === -1) {
         throw new Error(`Corruption start sequence ${corruptionStartSeq} not found in S3 history`);
     }
 
-    // Refuse to repair on top of a gappy or misattached history.
+    // STEP 4: validate everything before changing anything
     assertContiguousHistory(history, startIndex);
     await assertBoundaryLinksToTrustedChain(userId, history, startIndex);
 
-    // Atomically claim the lock. This is the authoritative concurrency
-    // guard — if another job/request already holds it, this throws here
-    // and nothing below is executed.
-    await lockLedgerForRepair(userId, incidentId);
-
-    emit(EVENTS.LEDGER_LOCKED, {
-        userId,
-        severity: "WARN",
-        message: "Ledger locked — repair started",
-        meta: { incidentId },
+    const dbLogs = await prisma.securityLog.findMany({
+        where: { userId, sequenceNumber: { gte: corruptionStartSeq } },
+        select: { sequenceNumber: true, createdAt: true },
     });
+    const lastBackup = history[history.length - 1];
+    if (dbLogs.some((log) => log.sequenceNumber > lastBackup.seq)) {
+        throw new Error(
+            `PostgreSQL has records after ${lastBackup.seq} with no S3 backup. ` +
+            `Refusing to repair, because those records would be left unlinked.`
+        );
+    }
 
-    // Atomic: restore all records from S3 from corruption point onward
-    const hmacSecret = process.env.JWT_SECRET || "guardian-shield-secret";
+    const records = prepareRecords(
+        history,
+        startIndex,
+        new Map(dbLogs.map((log) => [log.sequenceNumber, log.createdAt]))
+    );
 
-    const repairedResult = await prisma.$transaction(async (tx) => {
-        let restoredCount = 0;
+    // STEP 5: lock + restore in ONE database transaction (all or nothing)
+    await prisma.$transaction(async (tx) => {
+        await lockLedgerForRepair(tx, userId, incidentId);
 
-        for (let i = startIndex; i < history.length; i++) {
-            const record = history[i];
-
-            // Restore the transaction row (create if it was deleted or corrupted)
-            await tx.transaction.upsert({
-                where: { id: Number(record.transactionId) },
-                update: {
-                    userId: Number(record.userId),
-                    amount: String(record.transactionData?.amount ?? 0),
-                    description: record.transactionData?.description ?? "",
-                    createdAt: new Date(record.createdAt),
-                },
-                create: {
-                    id: Number(record.transactionId),
-                    userId: Number(record.userId),
-                    amount: String(record.transactionData?.amount ?? 0),
-                    description: record.transactionData?.description ?? "",
-                    createdAt: new Date(record.createdAt),
-                },
-            });
-
-            // Reconstruct audit data from S3 record
-            const auditData = record.auditLog?.auditData || {
-                id: record.transactionData.id,
-                userId: record.transactionData.userId,
-                amount: String(record.transactionData.amount),
-                description: record.transactionData.description,
-                createdAt: record.transactionData.createdAt,
+        for (const record of records) {
+            const transactionId = Number(record.transactionId);
+            const transaction = {
+                userId,
+                amount: record.auditData.amount,
+                description: record.auditData.description,
+                createdAt: new Date(record.auditData.createdAt),
             };
 
-            // Use the same hash timestamp that was originally used to create the
-            // currentHash. The audit worker stores this in the securityLog row,
-            // and verification will recompute using that timestamp. Falling back
-            // to S3's createdAt can silently break verification after repair.
-            const existingLog = await tx.securityLog.findUnique({
-                where: {
-                    userId_sequenceNumber: {
-                        userId: Number(record.userId),
-                        sequenceNumber: record.seq,
-                    },
-                },
+            await tx.transaction.upsert({
+                where: { id: transactionId },
+                update: transaction,
+                create: { id: transactionId, ...transaction },
             });
-            const hashTimestamp = existingLog?.createdAt ?? new Date(record.createdAt);
 
-            const rebuiltHash = require("../algorithams/generateHash").generateHash(
-                auditData,
-                record.prevHash,
-                hashTimestamp
-            );
-
-            // Regenerate HMAC using the S3-trusted hashes (ground truth)
-            const hmacSignature = generateHmac(
-                {
-                    auditData,
+            const log = {
+                transactionId,
+                previousHash: record.prevHash,
+                currentHash: record.hash,
+                hmacSignature: signAuditLog({
+                    auditData: record.auditData,
                     previousHash: record.prevHash,
-                    currentHash: rebuiltHash,
+                    currentHash: record.hash,
                     sequenceNumber: record.seq,
-                },
-                hmacSecret
-            );
+                }),
+                auditData: record.auditData,
+                createdAt: record.hashTimestamp,
+            };
 
-            // Upsert the security log entry (restore chain link)
-            //
-            // IMPORTANT — createdAt handling:
-            // The upstream audit worker has a bug where the createdAt value
-            // written into S3 backups (record.createdAt) is NOT the same
-            // timestamp that was actually hashed into record.hash — so
-            // trusting S3's createdAt here can never reproduce a matching
-            // hash at verification time, even for a perfectly clean repair.
-            //
-            // Mitigation without touching the write path: when the row
-            // already exists in the DB (tampered, not deleted), its
-            // createdAt is presumed to be the original value the hash was
-            // actually generated from — attackers who alter amount/
-            // description/currentHash typically don't also rewrite
-            // createdAt to stay self-consistent. So on UPDATE we leave
-            // createdAt untouched instead of overwriting it from S3.
-            //
-            // This is a best-effort assumption, not a guarantee — if
-            // createdAt itself was part of what got tampered, this won't
-            // catch it. It also cannot help the CREATE path (row was
-            // deleted, nothing in the DB to fall back on) — in that case
-            // S3's createdAt is used as a last resort and the restored
-            // hash may still fail verification. The only fully correct fix
-            // is at the write path (auditWorker.js), which is out of scope
-            // for this change.
             await tx.securityLog.upsert({
-                where: {
-                    userId_sequenceNumber: {
-                        userId: Number(record.userId),
-                        sequenceNumber: record.seq,
-                    },
-                },
-                update: {
-                    previousHash: record.prevHash,
-                    currentHash: rebuiltHash,
-                    hmacSignature,
-                    auditData,
-                    // Preserves the existing DB createdAt so verification uses the
-                    // same timestamp that originally produced the chain hash.
-                    createdAt: hashTimestamp,
-                },
-                create: {
-                    userId: Number(record.userId),
-                    sequenceNumber: record.seq,
-                    transactionId: Number(record.transactionId),
-                    previousHash: record.prevHash,
-                    currentHash: rebuiltHash,
-                    hmacSignature,
-                    auditData,
-                    createdAt: hashTimestamp,
-                },
+                where: { userId_sequenceNumber: { userId, sequenceNumber: record.seq } },
+                update: log,
+                create: { userId, sequenceNumber: record.seq, ...log },
             });
-
-            // Update chain-head pointer on the last record
-            if (i === history.length - 1) {
-                await tx.securityChainState.upsert({
-                    where: { userId: Number(record.userId) },
-                    update: {
-                        latestSequence: record.seq,
-                        latestHash: rebuiltHash,
-                    },
-                    create: {
-                        userId: Number(record.userId),
-                        latestSequence: record.seq,
-                        latestHash: rebuiltHash,
-                    },
-                });
-            }
-
-            restoredCount++;
         }
 
-        return { userId, restoredTransactions: restoredCount, incidentId };
-    });
+        // Point the chain head at the last restored record
+        const head = { latestSequence: lastBackup.seq, latestHash: lastBackup.hash };
+        await tx.securityChainState.upsert({
+            where: { userId },
+            update: head,
+            create: { userId, ...head },
+        });
+    }, REPAIR_TX_OPTIONS);
 
-    // Emit repair-complete event — ledger stays UNDER_REPAIR until SUPERADMIN unlocks
+    // STEP 6: the ledger stays UNDER_REPAIR until a SUPER_ADMIN unlocks it
     emit(EVENTS.REPAIR_COMPLETED, {
         userId,
         message: "Ledger chain restored from S3. Awaiting SUPERADMIN unlock.",
-        meta: {
-            incidentId,
-            restoredTransactions: repairedResult.restoredTransactions,
-        },
+        meta: { incidentId, restoredTransactions: records.length },
     });
 
-    return repairedResult;
+    return { userId, restoredTransactions: records.length, incidentId };
 }
 
 module.exports = {
     fetchTransactionHistoryFromS3,
     assertContiguousHistory,
     assertBoundaryLinksToTrustedChain,
-    lockLedgerForRepair,
-    unlockRepairedLedger,      // ← explicit SUPERADMIN unlock
-    repairUserLedgerFromS3,    // ← takes (userId, incidentId)
+    prepareRecords,
+    unlockRepairedLedger,      // explicit SUPERADMIN unlock
+    repairUserLedgerFromS3,    // takes (userId, incidentId)
 };

@@ -5,9 +5,12 @@ const auditQueue = require("../queues/auditQueue");
 const POLL_INTERVAL_MS = 4000;
 const POLL_LIMIT = 20;
 const STUCK_PROCESSING_MS = 5 * 60 * 1000; // 5 minutes
+const RETRY_FAILED_MS = 10 * 60 * 1000; // 10 minutes
+const RECOVERY_INTERVAL_MS = 60 * 1000; // look for both once a minute
 
 let intervalId = null;
 let isRunning = false;
+let lastRecoveryAt = 0;
 
 
 // ATOMIC CLAIM (Prevents race conditions)
@@ -102,6 +105,25 @@ async function resetStuckProcessingEvents() {
   return result.count;
 }
 
+// A FAILED event used all its queue attempts, for example during a long S3
+// outage. Put it back so its backup is not lost forever. The worker is
+// idempotent, so running the same event again is safe.
+async function retryFailedEvents() {
+  const result = await prisma.auditOutbox.updateMany({
+    where: {
+      status: "FAILED",
+      updatedAt: { lte: new Date(Date.now() - RETRY_FAILED_MS) },
+    },
+    data: { status: "PENDING" },
+  });
+
+  if (result.count > 0) {
+    console.log(`[OutboxScheduler] Retrying ${result.count} failed event(s)`);
+  }
+
+  return result.count;
+}
+
 // SINGLE CYCLE EXECUTION (Re-entrancy safe)
 async function tick() {
   if (isRunning) return;
@@ -109,6 +131,12 @@ async function tick() {
   isRunning = true;
 
   try {
+    if (Date.now() - lastRecoveryAt >= RECOVERY_INTERVAL_MS) {
+      lastRecoveryAt = Date.now();
+      await resetStuckProcessingEvents();
+      await retryFailedEvents();
+    }
+
     const count = await publishPendingEvents();
 
     if (count > 0) {
@@ -132,10 +160,7 @@ async function start() {
     `[OutboxScheduler] Started (interval: ${POLL_INTERVAL_MS}ms)`
   );
 
-  // recover stuck jobs first
-  await resetStuckProcessingEvents();
-
-  // immediate execution
+  // immediate execution (this also recovers stuck and failed events)
   await tick();
 
   // schedule polling
@@ -158,6 +183,7 @@ module.exports = {
   stop,
   publishPendingEvents,
   resetStuckProcessingEvents,
+  retryFailedEvents,
 };
 
 // crone-jobs/outboxSchedule.js

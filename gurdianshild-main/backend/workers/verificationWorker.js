@@ -1,6 +1,10 @@
 const { Worker } = require("bullmq");
 const connection = require("../config/redis");
 const { verifyUserHashChain } = require("../algorithams/verifyHashchain");
+const {
+  NIGHTLY_JOB_NAME,
+  scheduleNightlyVerification,
+} = require("../crone-jobs/scheduleVerification");
 
 /*
 |--------------------------------------------------------------------------
@@ -19,6 +23,11 @@ const worker = new Worker(
   "verification-queue",
 
   async (job) => {
+    // The nightly job only adds one verification job per user to this queue.
+    if (job.name === NIGHTLY_JOB_NAME) {
+      return scheduleNightlyVerification();
+    }
+
     try {
 
       console.log("\n================================");
